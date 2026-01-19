@@ -1,0 +1,150 @@
+import os
+import json
+from typing import Any, Dict, Optional
+
+import requests
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+
+def call_rest_api(
+    url: str,
+    method: str = "GET",
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Generic function to make REST API calls."""
+    try:
+        m = method.upper()
+        if m == "GET":
+            response = requests.get(url, params=params, headers=headers, timeout=60)
+        elif m == "POST":
+            response = requests.post(url, params=params, headers=headers, json=data, timeout=60)
+        else:
+            return {"error": f"Unsupported HTTP method: {method}"}
+
+        content_type = (response.headers.get("content-type") or "").lower()
+        response.raise_for_status()
+        if "application/json" in content_type:
+            payload: Any = response.json()
+        else:
+            payload = response.text
+        return {"status_code": response.status_code, "data": payload, "headers": dict(response.headers)}
+    except requests.exceptions.RequestException as e:
+        return {"error": f"API request failed: {str(e)}"}
+
+
+def _openai_chat_completions(
+    *,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: Optional[list[dict[str, Any]]] = None,
+    tool_choice: Optional[str] = None,
+) -> dict[str, Any]:
+    url = "https://api.openai.com/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    body: Dict[str, Any] = {"model": model, "messages": messages}
+    if tools is not None:
+        body["tools"] = tools
+    if tool_choice is not None:
+        body["tool_choice"] = tool_choice
+
+    resp = requests.post(url, headers=headers, json=body, timeout=60)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def run_agent_once(user_text: str, *, model: str = "gpt-4o-mini") -> str:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is missing. Put it in your .env file.")
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "call_rest_api",
+                "description": "Call a REST API endpoint (GET or POST) and return status code and response.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "method": {"type": "string", "enum": ["GET", "POST"]},
+                        "params": {"type": "object", "additionalProperties": True},
+                        "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "data": {"type": "object", "additionalProperties": True},
+                    },
+                    "required": ["url"],
+                },
+            },
+        }
+    ]
+
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "You are a helpful assistant. Use the call_rest_api tool when you need live data from an HTTP API. After tool results, summarize clearly for the user.",
+        },
+        {"role": "user", "content": user_text},
+    ]
+
+    first = _openai_chat_completions(api_key=api_key, model=model, messages=messages, tools=tools, tool_choice="auto")
+    msg = first["choices"][0]["message"]
+    tool_calls = msg.get("tool_calls") or []
+
+    if not tool_calls:
+        return msg.get("content") or ""
+
+    messages.append(msg)
+
+    for call in tool_calls:
+        fn = call.get("function", {})
+        name = fn.get("name")
+        args_raw = fn.get("arguments") or "{}"
+        try:
+            args = json.loads(args_raw)
+        except Exception:
+            args = {"url": "", "error": "Invalid tool arguments JSON"}
+
+        if name != "call_rest_api":
+            tool_result = {"error": f"Unknown tool: {name}"}
+        else:
+            tool_result = call_rest_api(
+                url=args.get("url", ""),
+                method=args.get("method", "GET"),
+                params=args.get("params"),
+                headers=args.get("headers"),
+                data=args.get("data"),
+            )
+
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.get("id"),
+                "content": json.dumps(tool_result),
+            }
+        )
+
+    second = _openai_chat_completions(api_key=api_key, model=model, messages=messages)
+    final_msg = second["choices"][0]["message"]
+    return final_msg.get("content") or ""
+
+
+def main():
+    while True:
+        user_text = input("\nAsk a question (or type 'quit'): ").strip()
+        if user_text.lower() in {"quit", "exit", "q"}:
+            break
+        try:
+            answer = run_agent_once(user_text)
+            print("\n" + answer)
+        except Exception as e:
+            print(f"\nError: {e}")
+
+
+if __name__ == "__main__":
+    main()
